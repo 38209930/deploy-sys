@@ -90,6 +90,14 @@ try:
             raise RuntimeError('发布失败，已恢复上一版 API')
         finally: stage.unlink(missing_ok=True)
         print('backup='+str(backup))
+        retention='/usr/local/sbin/test-backup-retention'
+        if os.path.isfile(retention):
+            # 运行版本已经验收成功，回收失败由测试机的定期任务重试。
+            try:
+                subprocess.run(['flock','-w','10','/run/test-backup-retention.lock',
+                                retention,'m1x','--apply'],check=True,timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                print('测试 API 已发布，备份回收等待定期重试',file=sys.stderr)
         sys.exit(0)
     status()
 except Exception as exc:
