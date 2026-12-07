@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """构建、发布和检查 DDMP 测试 API 与管理端。"""
 import argparse
+from email.parser import Parser
 import fcntl
 import hashlib
 from html.parser import HTMLParser
@@ -22,7 +23,8 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parent
 DDMP = Path('/Volumes/SSD/work/ddmp/prod')
 SOURCE = DDMP / 'stopmp/DDMP'
-SITE = 'https://ddmpapi-test.svision100.com'
+API_SITE = 'https://ddmpapi-test.svision100.com'
+OSS_SITE = 'https://ddmp-test.svision100.com'
 STATE = SCRIPTS.parent / 'data/local-ddmp-test'
 RELEASES = '/opt/ddmp-test/releases'
 COMMITS = {
@@ -39,9 +41,31 @@ def digest(path):
     return result.hexdigest()
 
 
-def public_get(path):
+def public_get(site, path):
     return subprocess.check_output(['curl', '-fsS', '--connect-timeout', '5', '--max-time', '20',
-                                    SITE + path])
+                                    site + path])
+
+
+def verify_oss_api_access():
+    for path, method, header in (('/api/login', 'POST', 'content-type'), ('/api/account', 'GET', 'token')):
+        try:
+            response = subprocess.check_output([
+                'curl', '-fsS', '--connect-timeout', '5', '--max-time', '10', '--suppress-connect-headers',
+                '-X', 'OPTIONS', '-D', '-', '-o', os.devnull, '-H', 'Origin: ' + OSS_SITE,
+                '-H', 'Access-Control-Request-Method: ' + method,
+                '-H', 'Access-Control-Request-Headers: ' + header, API_SITE + path,
+            ], text=True)
+        except (OSError, subprocess.CalledProcessError):
+            raise RuntimeError('测试 API 跨域预检请求失败 ' + path) from None
+        status, _, header_block = response.partition('\n')
+        fields = Parser().parsestr(header_block)
+        origins = fields.get_all('Access-Control-Allow-Origin')
+        methods = fields.get('Access-Control-Allow-Methods', '').split(',')
+        headers = fields.get('Access-Control-Allow-Headers', '').split(',')
+        if (not re.match(r'^HTTP/\S+ 2\d\d\b', status) or origins != [OSS_SITE]
+                or method not in {value.strip() for value in methods}
+                or header not in {value.strip().lower() for value in headers}):
+            raise RuntimeError('测试 API 未允许 OSS 管理端跨域访问 ' + path)
 
 
 def ecs(connection, component, action, **fields):
@@ -96,7 +120,7 @@ def node14():
     return node
 
 
-def build_web(connection, work, commit, node):
+def build_web(connection, work, commit, node, api_base):
     source = work / 'pc'
     repo = SOURCE / 'ddmp-pc'
     export_source(repo, commit, source, ('package.json', 'babel.config.js', '.browserslistrc',
@@ -124,7 +148,7 @@ def build_web(connection, work, commit, node):
     env = {name: value for name, value in os.environ.items() if not name.startswith('VUE_APP_')}
     env.update(NODE_ENV='production', PATH=str(node.parent) + ':' + env['PATH'],
                VUE_APP_DDMP_WEB_KEY=key, VUE_APP_DDMP_WEB_IV=iv,
-               VUE_APP_BASE_API='/api', VUE_APP_SDX_URL='/integration-unconfigured/sdx',
+               VUE_APP_BASE_API=api_base, VUE_APP_SDX_URL='/integration-unconfigured/sdx',
                VUE_APP_EXAM='/integration-unconfigured/exam',
                VUE_APP_EXAM_REPORT='/integration-unconfigured/exam-report',
                VUE_APP_MALL_API='/integration-unconfigured/mall',
@@ -177,8 +201,8 @@ class PageAssets(HTMLParser):
             self.paths.add(url.path.removeprefix('./').lstrip('/'))
 
 
-def verify_public_web(dist=None):
-    index = public_get('/index.html')
+def verify_oss_web(dist=None):
+    index = public_get(OSS_SITE, '/')
     sha = hashlib.sha256(index).hexdigest()
     if dist and sha != digest(dist / 'index.html'):
         raise RuntimeError('公网测试入口首页摘要不匹配')
@@ -186,7 +210,7 @@ def verify_public_web(dist=None):
     if not assets:
         raise RuntimeError('公网测试入口缺少管理端静态资源')
     for key in sorted(assets):
-        body = public_get('/' + key)
+        body = public_get(OSS_SITE, '/' + key)
         if dist and hashlib.sha256(body).hexdigest() != digest(dist / key):
             raise RuntimeError('公网测试入口静态资源摘要不匹配')
     print('public_index_sha256=' + sha + ' assets=' + str(len(assets)))
@@ -210,36 +234,26 @@ def upload(connection, component, commit, artifact, **fields):
 
 
 def publish_web(connection, work, commit, server_only):
+    if not server_only:
+        verify_oss_api_access()
     node = node14()
-    dist = build_web(connection, work, commit, node)
-    index_sha = digest(dist / 'index.html')
-    artifact = work / 'web.tar'
-    with tarfile.open(artifact, 'w') as archive:
-        for file in sorted(dist.rglob('*')):
-            if file.is_file():
-                archive.add(file, arcname=str(file.relative_to(dist)), recursive=False)
+    api_base = '/api' if server_only else API_SITE + '/api'
+    dist = build_web(connection, work, commit, node, api_base)
     if server_only:
-        upload(connection, 'web', commit, artifact, index_sha256=index_sha)
-        verify_public_web(dist)
+        artifact = work / 'web.tar'
+        with tarfile.open(artifact, 'w') as archive:
+            for file in sorted(dist.rglob('*')):
+                if file.is_file():
+                    archive.add(file, arcname=str(file.relative_to(dist)), recursive=False)
+        upload(connection, 'web', commit, artifact, index_sha256=digest(dist / 'index.html'))
         return
     backup = Path(tempfile.mkdtemp(prefix='oss-' + commit[:8] + '-', dir=STATE))
     try:
         print(oss(node, 'publish', dist=dist, backup=backup).strip(), flush=True)
+        verify_oss_web(dist)
     except (RuntimeError, OSError, subprocess.SubprocessError):
         oss(node, 'rollback', backup=backup)
         raise
-    try:
-        upload(connection, 'web', commit, artifact, index_sha256=index_sha)
-    except (RuntimeError, OSError, subprocess.SubprocessError):
-        # SSH 失去连接后先核对运行中的版本，避免把已生效的发布误回滚。
-        try:
-            current = ecs(connection, 'web', 'status')
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            raise RuntimeError('静态入口切换结果待核实，OSS 回退记录位于 ' + str(backup)) from None
-        if 'index_sha256=' + index_sha not in current.splitlines():
-            oss(node, 'rollback', backup=backup)
-            raise
-    verify_public_web(dist)
 
 
 def main():
@@ -254,18 +268,20 @@ def main():
         parser.error('发布需使用完整 Git 提交，restart 只适用于 API')
     if args.server_only and args.component != 'web':
         parser.error('--server-only 仅适用于管理端')
+    if args.component == 'web' and not args.server_only and args.action == 'status':
+        actual = verify_oss_web()
+        result = oss(node14(), 'status')
+        if 'oss_index_sha256=' + actual not in result.splitlines():
+            raise RuntimeError('测试入口与测试 OSS 首页摘要不一致')
+        print(result.strip())
+        verify_oss_api_access()
+        print('oss_api_cors=ok')
+        return
     connection = runpy.run_path(str(SCRIPTS / 'm1x-test-api.py'))['Connection']()
     if args.action != 'deploy':
         ecs(connection, args.component, args.action)
-        if args.component == 'web':
-            actual = verify_public_web()
-            if not args.server_only:
-                result = oss(node14(), 'status')
-                if 'oss_index_sha256=' + actual not in result.splitlines():
-                    raise RuntimeError('测试入口与测试 OSS 首页摘要不一致')
-                print(result.strip())
-        else:
-            print('public_health=' + json.loads(public_get('/healthz'))['status'])
+        if args.component == 'api':
+            print('public_health=' + json.loads(public_get(API_SITE, '/healthz'))['status'])
         return
     commit = args.commit or COMMITS[args.component]
     print('DDMP test ' + args.component + ' commit=' + commit, flush=True)
@@ -279,7 +295,7 @@ def main():
             work = Path(directory)
             if args.component == 'api':
                 upload(connection, 'api', commit, build_api(work, commit))
-                print('public_health=' + json.loads(public_get('/healthz'))['status'])
+                print('public_health=' + json.loads(public_get(API_SITE, '/healthz'))['status'])
             else:
                 publish_web(connection, work, commit, args.server_only)
 
