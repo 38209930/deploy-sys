@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""构建、发布和检查 DDMP 测试 API 与管理端。"""
+import argparse
+import fcntl
+import hashlib
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+import uuid
+import zipfile
+
+SCRIPTS = Path(__file__).resolve().parent
+DDMP = Path('/Volumes/SSD/work/ddmp/prod')
+SOURCE = DDMP / 'stopmp/DDMP'
+SITE = 'https://ddmpapi-test.svision100.com'
+STATE = SCRIPTS.parent / 'data/local-ddmp-test'
+RELEASES = '/opt/ddmp-test/releases'
+COMMITS = {
+    'api': '1dd5e5069ae0ef3fa947a09393210d25907172d4',
+    'web': 'badebd8d628ebc73935eaceaeabc681fd14e3474',
+}
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open('rb') as stream:
+        for part in iter(lambda: stream.read(1024 * 1024), b''):
+            result.update(part)
+    return result.hexdigest()
+
+
+def public_get(path):
+    return subprocess.check_output(['curl', '-fsS', '--connect-timeout', '5', '--max-time', '20',
+                                    SITE + path])
+
+
+def ecs(connection, component, action, **fields):
+    source = (SCRIPTS / 'ddmp-test-ecs.py').read_text()
+    request = dict(component=component, action=action, **fields)
+    return connection.run('python3 -c ' + shlex.quote(source), payload=json.dumps(request))
+
+
+def export_source(repo, commit, directory, paths, excludes=()):
+    directory.mkdir()
+    archive = directory.parent / 'source.tar'
+    subprocess.run(['git', '-C', str(repo), 'archive', '-o', str(archive), commit, *paths], check=True)
+    options = ['--exclude=' + item for item in excludes]
+    subprocess.run(['tar', '-xf', str(archive), '-C', str(directory), *options], check=True)
+    archive.unlink()
+
+
+def build_api(work, commit):
+    source = work / 'api'
+    export_source(SOURCE / 'ddmp-api', commit, source, ('pom.xml', 'train-*'),
+                  ('*/application*.yml', '*/application*.yaml', '*/application*.properties'))
+    token = source / 'train-common/src/main/java/com/ruishi/train/util/TokenUtil.java'
+    code, count = re.subn(r'SIGNING_KEY_TYPE\s*=\s*"[^"\r\n]+";',
+                          'SIGNING_KEY_TYPE = java.util.Objects.requireNonNull('
+                          'System.getenv("DDMP_TEST_JWT_SIGNING_KEY"));', token.read_text())
+    if count != 1:
+        raise RuntimeError('测试 JWT 构建替换项与源码不匹配')
+    token.write_text(code)
+    java = '/Library/Java/JavaVirtualMachines/jdk-1.8.jdk/Contents/Home'
+    env = dict(os.environ, JAVA_HOME=java, PATH=java + '/bin:' + os.environ['PATH'])
+    mvn = shutil.which('mvn') or '/usr/local/apache-maven-4.0.0/bin/mvn'
+    subprocess.run([mvn, '-q', '-pl', 'train-web', '-am', '-DskipTests', 'package'],
+                   cwd=source, env=env, check=True)
+    jar = source / 'train-web/target/train-web-test-1.0.2.jar'
+    with zipfile.ZipFile(jar) as artifact:
+        names = artifact.namelist()
+        if 'BOOT-INF/classes/com/ruishi/train/TrainApplication.class' not in names:
+            raise RuntimeError('制品缺少 DDMP API 入口')
+        if any(re.search(r'/application[^/]*\.(yml|yaml|properties)$', name) for name in names):
+            raise RuntimeError('制品包含 Spring 应用配置')
+    return jar
+
+
+def node14():
+    npm_root = Path(os.environ.get('NVM_DIR', str(Path.home() / '.nvm'))) / 'versions/node'
+    choices = sorted(npm_root.glob('v14.*/bin/node'), reverse=True)
+    node = choices[0] if choices else Path(shutil.which('node') or 'node')
+    version = subprocess.check_output([node, '-p', 'process.versions.node.split(".")[0]+":"+process.arch'],
+                                      text=True).strip()
+    if version != '14:x64':
+        raise RuntimeError('DDMP 管理端构建需要 x86_64 Node 14')
+    return node
+
+
+def build_web(connection, work, commit, node):
+    source = work / 'pc'
+    repo = SOURCE / 'ddmp-pc'
+    export_source(repo, commit, source, ('package.json', 'babel.config.js', '.browserslistrc',
+                                        '.eslintrc.js', '.prettierrc.js', 'jsconfig.json',
+                                        'vue.config.js', 'postcss.config.js', 'public', 'src'))
+    (source / 'node_modules').symlink_to(repo / 'node_modules', target_is_directory=True)
+    # 管理端原有登录协议要求浏览器持有这两个测试参数。服务端签名密钥仍由 systemd 加载。
+    client_config = ('import json; from pathlib import Path; '
+                     'root = Path("/opt/ddmp-test/secrets"); '
+                     'print(json.dumps([(root / name).read_text().strip() for name in ("web-key", "web-iv")]))')
+    credentials = json.loads(connection.run('python3 -c ' + shlex.quote(client_config), quiet=True))
+    if len(credentials) != 2 or any(not re.fullmatch(r'[ -~]+', item) for item in credentials):
+        raise RuntimeError('测试客户端 AES 参数格式不匹配')
+    key, iv = credentials
+    if len(key) not in (16, 24, 32) or len(iv) != 16:
+        raise RuntimeError('测试客户端 AES 参数长度不匹配')
+    crypto_file = source / 'src/utils/crypto.js'
+    code = crypto_file.read_text()
+    for name in ('key', 'iv'):
+        code, count = re.subn(r'(' + name + r': CryptoJS\.enc\.Latin1\.parse\()[\'"][^\r\n]+?[\'"](\))',
+                              lambda match: match[1] + 'process.env.VUE_APP_DDMP_WEB_' + name.upper() + match[2], code)
+        if count != 1:
+            raise RuntimeError('测试管理端登录构建项与源码不匹配')
+    crypto_file.write_text(code)
+    env = {name: value for name, value in os.environ.items() if not name.startswith('VUE_APP_')}
+    env.update(NODE_ENV='production', PATH=str(node.parent) + ':' + env['PATH'],
+               VUE_APP_DDMP_WEB_KEY=key, VUE_APP_DDMP_WEB_IV=iv,
+               VUE_APP_BASE_API='/api', VUE_APP_SDX_URL='/integration-unconfigured/sdx',
+               VUE_APP_EXAM='/integration-unconfigured/exam',
+               VUE_APP_EXAM_REPORT='/integration-unconfigured/exam-report',
+               VUE_APP_MALL_API='/integration-unconfigured/mall',
+               VUE_APP_MICRO_SERVICE_API='/integration-unconfigured/micro-service')
+    # 构建失败时不回显可能带有浏览器配置的源码片段。
+    result = subprocess.run([node.parent / 'npm', 'run', 'build:prod'], cwd=source, env=env,
+                            capture_output=True, text=True)
+    if result.returncode:
+        output = result.stdout + '\n' + result.stderr
+        for item in credentials:
+            output = output.replace(item, '[test client parameter]')
+        print('\n'.join(output.splitlines()[-24:]), file=sys.stderr)
+        raise RuntimeError('测试管理端构建失败')
+    print('管理端构建成功 commit=' + commit[:8], flush=True)
+    return source / 'dist'
+
+
+def oss(node, action, *, dist=None, backup=None):
+    document = (DDMP / 'deploy/ddmp-ecs.md').read_text()
+    block = re.search(r'"OSS测试环境"\s*:\s*(\{[^}]+\})', document)
+    settings = json.loads(re.sub(r',\s*}', '}', block[1])) if block else {}
+    if (settings.get('Name'), settings.get('endpoint')) != (
+        'digital-defocusing-myopia-prevention-test', 'oss-cn-beijing.aliyuncs.com'
+    ):
+        raise RuntimeError('DDMP 部署文档中的 OSS 测试目标不匹配')
+    env = dict(os.environ, DDMP_OSS_ACCESS_KEY_ID=settings['AccessKeyID'],
+               DDMP_OSS_ACCESS_KEY_SECRET=settings['AccessKeySecret'])
+    dependencies = SOURCE / 'ddmp-pc/node_modules'
+    result = subprocess.run([node, SCRIPTS / 'ddmp-test-oss.js', action, dependencies,
+                             str(dist or ''), str(backup or '')],
+                            env=env, capture_output=True, text=True)
+    if result.returncode:
+        error = re.fullmatch(r'OSS ([0-9]*) ([A-Za-z0-9_-]+)\s*', result.stderr)
+        detail = ' '.join(error.groups()).strip() if error else '请检查测试桶与凭据权限'
+        raise RuntimeError('测试 OSS ' + action + ' 失败 ' + detail)
+    return result.stdout
+
+
+class PageAssets(HTMLParser):
+    def __init__(self, index):
+        super().__init__()
+        self.paths = set()
+        self.feed(index.decode('utf-8'))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        value = attrs.get({'script': 'src', 'link': 'href'}.get(tag))
+        url = urlsplit(value) if value else None
+        if url and not url.netloc and not url.scheme and url.path.endswith(('.js', '.css')):
+            self.paths.add(url.path.removeprefix('./').lstrip('/'))
+
+
+def verify_public_web(dist=None):
+    index = public_get('/index.html')
+    sha = hashlib.sha256(index).hexdigest()
+    if dist and sha != digest(dist / 'index.html'):
+        raise RuntimeError('公网测试入口首页摘要不匹配')
+    assets = PageAssets(index).paths
+    if not assets:
+        raise RuntimeError('公网测试入口缺少管理端静态资源')
+    for key in sorted(assets):
+        body = public_get('/' + key)
+        if dist and hashlib.sha256(body).hexdigest() != digest(dist / key):
+            raise RuntimeError('公网测试入口静态资源摘要不匹配')
+    print('public_index_sha256=' + sha + ' assets=' + str(len(assets)))
+    return sha
+
+
+def upload(connection, component, commit, artifact, **fields):
+    upload_id = uuid.uuid4().hex
+    suffix = '.jar' if component == 'api' else '.tar'
+    stage = RELEASES + '/.deploy-' + upload_id + suffix
+    try:
+        connection.run((artifact, stage), copy=True)
+        ecs(connection, component, 'deploy', upload_id=upload_id, commit=commit,
+            sha256=digest(artifact), **fields)
+    except Exception:
+        try:
+            connection.run('rm -f -- ' + shlex.quote(stage))
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            print('测试上传临时文件清理待核实 ' + stage, file=sys.stderr)
+        raise
+
+
+def publish_web(connection, work, commit, server_only):
+    node = node14()
+    dist = build_web(connection, work, commit, node)
+    index_sha = digest(dist / 'index.html')
+    artifact = work / 'web.tar'
+    with tarfile.open(artifact, 'w') as archive:
+        for file in sorted(dist.rglob('*')):
+            if file.is_file():
+                archive.add(file, arcname=str(file.relative_to(dist)), recursive=False)
+    if server_only:
+        upload(connection, 'web', commit, artifact, index_sha256=index_sha)
+        verify_public_web(dist)
+        return
+    backup = Path(tempfile.mkdtemp(prefix='oss-' + commit[:8] + '-', dir=STATE))
+    try:
+        print(oss(node, 'publish', dist=dist, backup=backup).strip(), flush=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        oss(node, 'rollback', backup=backup)
+        raise
+    try:
+        upload(connection, 'web', commit, artifact, index_sha256=index_sha)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        # SSH 失去连接后先核对运行中的版本，避免把已生效的发布误回滚。
+        try:
+            current = ecs(connection, 'web', 'status')
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise RuntimeError('静态入口切换结果待核实，OSS 回退记录位于 ' + str(backup)) from None
+        if 'index_sha256=' + index_sha not in current.splitlines():
+            oss(node, 'rollback', backup=backup)
+            raise
+    verify_public_web(dist)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('component', choices=('api', 'web'))
+    parser.add_argument('action', choices=('deploy', 'status', 'restart'))
+    parser.add_argument('--commit', help='已验证且与当前测试配置兼容的完整 Git 提交')
+    parser.add_argument('--server-only', action='store_true', help='仅发布或检查测试服务器上的管理端')
+    args = parser.parse_args()
+    if (args.commit and (args.action != 'deploy' or not re.fullmatch(r'[a-f0-9]{40}', args.commit))
+            or args.component == 'web' and args.action == 'restart'):
+        parser.error('发布需使用完整 Git 提交，restart 只适用于 API')
+    if args.server_only and args.component != 'web':
+        parser.error('--server-only 仅适用于管理端')
+    connection = runpy.run_path(str(SCRIPTS / 'm1x-test-api.py'))['Connection']()
+    if args.action != 'deploy':
+        ecs(connection, args.component, args.action)
+        if args.component == 'web':
+            actual = verify_public_web()
+            if not args.server_only:
+                result = oss(node14(), 'status')
+                if 'oss_index_sha256=' + actual not in result.splitlines():
+                    raise RuntimeError('测试入口与测试 OSS 首页摘要不一致')
+                print(result.strip())
+        else:
+            print('public_health=' + json.loads(public_get('/healthz'))['status'])
+        return
+    commit = args.commit or COMMITS[args.component]
+    print('DDMP test ' + args.component + ' commit=' + commit, flush=True)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / 'publish.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('已有 DDMP 测试发布正在执行') from None
+        with tempfile.TemporaryDirectory(prefix='build-', dir=STATE) as directory:
+            work = Path(directory)
+            if args.component == 'api':
+                upload(connection, 'api', commit, build_api(work, commit))
+                print('public_health=' + json.loads(public_get('/healthz'))['status'])
+            else:
+                publish_web(connection, work, commit, args.server_only)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        print('DDMP 测试操作失败 ' + detail, file=sys.stderr)
+        sys.exit(1)

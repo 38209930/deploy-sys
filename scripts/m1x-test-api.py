@@ -123,7 +123,7 @@ class Connection:
         self.user = fields['username']
         self.password = fields['password']
 
-    def run(self, command, *, payload=None, copy=False):
+    def run(self, command, *, payload=None, copy=False, quiet=False):
         # 密码仅经匿名管道交给 sshpass，不进入命令、环境变量或日志。
         read_fd, write_fd = os.pipe()
         try:
@@ -143,12 +143,13 @@ class Connection:
                                     pass_fds=(read_fd,), timeout=240)
         finally:
             os.close(read_fd)
-        if result.stdout and not copy:
+        if result.stdout and not copy and not quiet:
             print(result.stdout.strip(), flush=True)
         if result.returncode:
             # 远端脚本仅输出固定错误；不转发 SSH 的配置或底层认证信息。
             detail = result.stderr.strip() if not copy and result.stderr.startswith(('API ', '测试 ', '发布失败', '上传')) else ''
             raise RuntimeError(detail or '测试 SSH 操作未确认成功，请先检查状态')
+        return result.stdout
 
     def remote(self, action, **values):
         self.run('python3 -c ' + shlex.quote(REMOTE), payload=json.dumps(dict(action=action, **values)))
