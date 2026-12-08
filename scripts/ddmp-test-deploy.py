@@ -28,8 +28,8 @@ OSS_SITE = 'https://ddmp-test.svision100.com'
 STATE = SCRIPTS.parent / 'data/local-ddmp-test'
 RELEASES = '/opt/ddmp-test/releases'
 COMMITS = {
-    'api': '7c172ff717f561d3bfa61811967cf77e86606de4',
-    'web': 'b9058ad4ba367f5ffd35226b2e4350c1734b72ab',
+    'api': '1d95209456e56cc1b6f732affd6deef749f89fd6',
+    'web': '9f8718d61ef9670f0b553f540390c6dbfe8f088a',
     'exam': '8ed284f53256ddc65b1798234f5dd9191bfc1002',
 }
 
