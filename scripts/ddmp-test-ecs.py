@@ -53,6 +53,56 @@ def activate(release, link):
     os.replace(link, CURRENT)
 
 
+def update_gateway(release):
+    config = release / 'nginx.conf'
+    original = config.read_text()
+    source = original
+    if 'map "$request_method:$uri" $ddmp_channel_read {' in source:
+        source = source.replace('$ddmp_channel_read', '$ddmp_legacy_read')
+        channel = '        ~^(?:GET|HEAD|OPTIONS):/api/channel/[0-9]+$ 1;'
+        if source.count(channel) != 1:
+            raise RuntimeError('测试网关未找到现有渠道放行规则')
+        source = source.replace(channel, channel +
+                                '\n        ~^(?:GET|HEAD|OPTIONS):/api/patients/[0-9]+/exam(?:_userid)?$ 1;')
+    if not all(value in source for value in (
+        'map "$request_method:$uri" $ddmp_legacy_read {',
+        ':/api/patients/[0-9]+/exam(?:_userid)?$ 1;',
+    )):
+        raise RuntimeError('测试网关缺少检查端兼容规则')
+    exam_location = '        location ^~ /exam-client/ {'
+    if exam_location not in source:
+        anchor = '        location ^~ /integration-unconfigured/ { return 404; }'
+        if source.count(anchor) != 1:
+            raise RuntimeError('测试网关未找到静态入口配置')
+        source = source.replace(anchor, '\n'.join((
+            exam_location,
+            '            root /opt/ddmp-test/current;',
+            '            try_files $uri $uri/ =404;',
+            '        }',
+            anchor,
+        )))
+    if source == original:
+        return False
+    # 制品目录通过硬链接复制，先新建文件再替换。
+    staged = release / '.nginx.conf.new'
+    staged.write_text(source)
+    staged.chmod(config.stat().st_mode & 0o777)
+    os.replace(staged, config)
+    return True
+
+
+def reload_gateway():
+    prefix = str(CURRENT) + '/'
+    command = [str(CURRENT / 'proxy/usr/sbin/nginx'), '-p', prefix,
+               '-c', str(CURRENT / 'nginx.conf')]
+    subprocess.run(command + ['-t'], check=True, timeout=10)
+    subprocess.run(command + ['-s', 'reload'], check=True, timeout=10)
+
+
+def static_path(component):
+    return '/exam-client/index.html' if component == 'exam' else '/index.html'
+
+
 def deploy(request, current):
     component, upload_id, commit = (request[key] for key in ('component', 'upload_id', 'commit'))
     if not re.fullmatch(r'[0-9a-f]{32}', upload_id) or not re.fullmatch(r'[0-9a-f]{40}', commit):
@@ -69,8 +119,9 @@ def deploy(request, current):
             os.chmod(stage, 0o644)
             os.replace(stage, release / 'api.jar')
         else:
-            web = release / 'web'
-            shutil.rmtree(web)
+            web = release / ('exam-client' if component == 'exam' else 'web')
+            if web.exists():
+                shutil.rmtree(web)
             web.mkdir(mode=0o755)
             with tarfile.open(stage, 'r') as archive:
                 for entry in archive:
@@ -84,20 +135,25 @@ def deploy(request, current):
                     target.chmod(0o644)
             if digest(web / 'index.html') != request['index_sha256']:
                 raise RuntimeError('上传的静态首页摘要不匹配')
+        gateway_changed = update_gateway(release)
         activate(release, link)
         try:
+            if gateway_changed:
+                reload_gateway()
             if component == 'api':
                 systemctl('restart', API)
                 ready(API, '/healthz')
-            elif hashlib.sha256(ready(WEB, '/index.html')).hexdigest() != request['index_sha256']:
+            elif hashlib.sha256(ready(WEB, static_path(component))).hexdigest() != request['index_sha256']:
                 raise RuntimeError('测试入口首页摘要不匹配')
         except (OSError, RuntimeError, subprocess.SubprocessError):
             activate(current, link)
+            if gateway_changed:
+                reload_gateway()
             if component == 'api':
                 systemctl('restart', API)
                 ready(API, '/healthz')
-            else:
-                ready(WEB, '/index.html')
+            elif (current / 'exam-client/index.html').is_file() or component == 'web':
+                ready(WEB, static_path(component))
             raise RuntimeError('发布失败，已恢复上一个测试版本')
     finally:
         stage.unlink(missing_ok=True)
@@ -116,10 +172,10 @@ def main(request):
             if systemctl('show', service, '-p', 'WorkingDirectory', '--value') != str(CURRENT):
                 raise RuntimeError('测试服务运行目录不匹配 ' + service)
         component, action = request['component'], request['action']
-        if component not in ('api', 'web'):
+        if component not in ('api', 'web', 'exam'):
             raise RuntimeError('测试发布组件无效')
         if action == 'status':
-            body = ready(API, '/healthz') if component == 'api' else ready(WEB, '/index.html')
+            body = ready(API, '/healthz') if component == 'api' else ready(WEB, static_path(component))
             if component == 'api':
                 print('health=' + json.loads(body)['status'])
                 print('api_sha256=' + digest(current / 'api.jar'))

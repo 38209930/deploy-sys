@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""构建、发布和检查 DDMP 测试 API 与管理端。"""
+"""构建、发布和检查 DDMP 测试 API、管理端与检查端。"""
 import argparse
 from email.parser import Parser
 import fcntl
@@ -28,8 +28,9 @@ OSS_SITE = 'https://ddmp-test.svision100.com'
 STATE = SCRIPTS.parent / 'data/local-ddmp-test'
 RELEASES = '/opt/ddmp-test/releases'
 COMMITS = {
-    'api': '1bdef8f86580ae813494f9a5da7930e7a3aab98d',
+    'api': '7c172ff717f561d3bfa61811967cf77e86606de4',
     'web': 'b9058ad4ba367f5ffd35226b2e4350c1734b72ab',
+    'exam': '8ed284f53256ddc65b1798234f5dd9191bfc1002',
 }
 
 
@@ -128,13 +129,7 @@ def node14():
     return node
 
 
-def build_web(connection, work, commit, node, api_base):
-    source = work / 'pc'
-    repo = SOURCE / 'ddmp-pc'
-    export_source(repo, commit, source, ('package.json', 'babel.config.js', '.browserslistrc',
-                                        '.eslintrc.js', '.prettierrc.js', 'jsconfig.json',
-                                        'vue.config.js', 'postcss.config.js', 'public', 'src'))
-    (source / 'node_modules').symlink_to(repo / 'node_modules', target_is_directory=True)
+def test_client_credentials(connection):
     # 管理端原有登录协议要求浏览器持有这两个测试参数。服务端签名密钥仍由 systemd 加载。
     client_config = ('import json; from pathlib import Path; '
                      'root = Path("/opt/ddmp-test/secrets"); '
@@ -145,13 +140,35 @@ def build_web(connection, work, commit, node, api_base):
     key, iv = credentials
     if len(key) not in (16, 24, 32) or len(iv) != 16:
         raise RuntimeError('测试客户端 AES 参数长度不匹配')
-    crypto_file = source / 'src/utils/crypto.js'
+    return credentials
+
+
+def build_frontend(connection, work, commit, node, api_base, component):
+    exam = component == 'exam'
+    project = 'exam' if exam else 'pc'
+    name_cn = '检查端' if exam else '管理端'
+    source = work / project
+    repo = SOURCE / ('ddmp-' + project)
+    config = 'tsconfig.json' if exam else 'jsconfig.json'
+    export_source(repo, commit, source, ('package.json', 'babel.config.js', '.browserslistrc',
+                                        '.eslintrc.js', '.prettierrc.js', config,
+                                        'vue.config.js', 'postcss.config.js', 'public', 'src'))
+    (source / 'node_modules').symlink_to(repo / 'node_modules', target_is_directory=True)
+    credentials = test_client_credentials(connection)
+    key, iv = credentials
+    crypto_file = source / ('src/utils/crypto.ts' if exam else 'src/utils/crypto.js')
     code = crypto_file.read_text()
     for name in ('key', 'iv'):
-        code, count = re.subn(r'(' + name + r': CryptoJS\.enc\.Latin1\.parse\()[\'"][^\r\n]+?[\'"](\))',
-                              lambda match: match[1] + 'process.env.VUE_APP_DDMP_WEB_' + name.upper() + match[2], code)
+        if exam:
+            pattern = r'(^\s*let ' + name + r' = )[^\r\n]+'
+            code, count = re.subn(pattern,
+                                  lambda match: match[1] + 'process.env.VUE_APP_DDMP_WEB_' + name.upper(),
+                                  code, flags=re.MULTILINE)
+        else:
+            code, count = re.subn(r'(' + name + r': CryptoJS\.enc\.Latin1\.parse\()[\'"][^\r\n]+?[\'"](\))',
+                                  lambda match: match[1] + 'process.env.VUE_APP_DDMP_WEB_' + name.upper() + match[2], code)
         if count != 1:
-            raise RuntimeError('测试管理端登录构建项与源码不匹配')
+            raise RuntimeError('测试' + name_cn + '登录构建项与源码不匹配')
     crypto_file.write_text(code)
     env = {name: value for name, value in os.environ.items() if not name.startswith('VUE_APP_')}
     env.update(NODE_ENV='production', PATH=str(node.parent) + ':' + env['PATH'],
@@ -169,9 +186,13 @@ def build_web(connection, work, commit, node, api_base):
         output = result.stdout + '\n' + result.stderr
         for item in credentials:
             output = output.replace(item, '[test client parameter]')
-        print('\n'.join(output.splitlines()[-24:]), file=sys.stderr)
-        raise RuntimeError('测试管理端构建失败')
-    print('管理端构建成功 commit=' + commit[:8], flush=True)
+        lines = output.splitlines()
+        first_error = next((i for i, line in enumerate(lines)
+                            if re.search(r'failed to compile|module build failed|error in ', line, re.IGNORECASE)), None)
+        print('\n'.join(lines[-24:] if first_error is None else lines[first_error:first_error + 24]),
+              file=sys.stderr)
+        raise RuntimeError('测试' + name_cn + '构建失败')
+    print(name_cn + '构建成功 commit=' + commit[:8], flush=True)
     return source / 'dist'
 
 
@@ -247,14 +268,9 @@ def publish_web(connection, work, commit, server_only):
         verify_oss_api_access()
     node = node14()
     api_base = '/api' if server_only else API_SITE + '/api'
-    dist = build_web(connection, work, commit, node, api_base)
+    dist = build_frontend(connection, work, commit, node, api_base, 'web')
     if server_only:
-        artifact = work / 'web.tar'
-        with tarfile.open(artifact, 'w') as archive:
-            for file in sorted(dist.rglob('*')):
-                if file.is_file():
-                    archive.add(file, arcname=str(file.relative_to(dist)), recursive=False)
-        upload(connection, 'web', commit, artifact, index_sha256=digest(dist / 'index.html'))
+        publish_static(connection, work, 'web', commit, dist)
         return
     backup = Path(tempfile.mkdtemp(prefix='oss-' + commit[:8] + '-', dir=STATE))
     try:
@@ -265,15 +281,40 @@ def publish_web(connection, work, commit, server_only):
         raise
 
 
+def publish_static(connection, work, component, commit, dist):
+    artifact = work / (component + '.tar')
+    with tarfile.open(artifact, 'w') as archive:
+        for file in sorted(dist.rglob('*')):
+            if file.is_file():
+                archive.add(file, arcname=str(file.relative_to(dist)), recursive=False)
+    upload(connection, component, commit, artifact, index_sha256=digest(dist / 'index.html'))
+
+
+def verify_public_exam(dist=None):
+    prefix = '/exam-client/'
+    index = public_get(API_SITE, prefix)
+    sha = hashlib.sha256(index).hexdigest()
+    if dist and sha != digest(dist / 'index.html'):
+        raise RuntimeError('公网检查端首页摘要不匹配')
+    assets = PageAssets(index).paths
+    if not assets:
+        raise RuntimeError('公网检查端缺少静态资源')
+    for key in sorted(assets):
+        body = public_get(API_SITE, prefix + key)
+        if dist and hashlib.sha256(body).hexdigest() != digest(dist / key):
+            raise RuntimeError('公网检查端静态资源摘要不匹配')
+    print('public_exam_index_sha256=' + sha + ' assets=' + str(len(assets)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('component', choices=('api', 'web'))
+    parser.add_argument('component', choices=('api', 'web', 'exam'))
     parser.add_argument('action', choices=('deploy', 'status', 'restart'))
     parser.add_argument('--commit', help='已验证且与当前测试配置兼容的完整 Git 提交')
     parser.add_argument('--server-only', action='store_true', help='仅发布或检查测试服务器上的管理端')
     args = parser.parse_args()
     if (args.commit and (args.action != 'deploy' or not re.fullmatch(r'[a-f0-9]{40}', args.commit))
-            or args.component == 'web' and args.action == 'restart'):
+            or args.component != 'api' and args.action == 'restart'):
         parser.error('发布需使用完整 Git 提交，restart 只适用于 API')
     if args.server_only and args.component != 'web':
         parser.error('--server-only 仅适用于管理端')
@@ -285,6 +326,9 @@ def main():
         print(result.strip())
         verify_oss_api_access()
         print('oss_api_cors=ok')
+        return
+    if args.component == 'exam' and args.action == 'status':
+        verify_public_exam()
         return
     connection = runpy.run_path(str(SCRIPTS / 'm1x-test-api.py'))['Connection']()
     if args.action != 'deploy':
@@ -305,6 +349,10 @@ def main():
             if args.component == 'api':
                 upload(connection, 'api', commit, build_api(work, commit))
                 print('public_health=' + json.loads(public_get(API_SITE, '/healthz'))['status'])
+            elif args.component == 'exam':
+                dist = build_frontend(connection, work, commit, node14(), '/api', 'exam')
+                publish_static(connection, work, 'exam', commit, dist)
+                verify_public_exam(dist)
             else:
                 publish_web(connection, work, commit, args.server_only)
 
