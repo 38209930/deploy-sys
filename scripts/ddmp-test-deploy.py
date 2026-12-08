@@ -28,8 +28,8 @@ OSS_SITE = 'https://ddmp-test.svision100.com'
 STATE = SCRIPTS.parent / 'data/local-ddmp-test'
 RELEASES = '/opt/ddmp-test/releases'
 COMMITS = {
-    'api': '981242df452d9e039c5609e9049fd645c22da75a',
-    'web': 'e6052ae35b29c941e95ccbcfc8a652e2452a9f09',
+    'api': '1bdef8f86580ae813494f9a5da7930e7a3aab98d',
+    'web': 'b9058ad4ba367f5ffd35226b2e4350c1734b72ab',
 }
 
 
@@ -47,13 +47,20 @@ def public_get(site, path):
 
 
 def verify_oss_api_access():
-    for path, method, header in (('/api/login', 'POST', 'content-type'), ('/api/account', 'GET', 'token')):
+    checks = (
+        ('/api/login', 'POST', 'content-type'),
+        ('/api/account', 'GET', 'token'),
+        ('/api/patient-reports/patient', 'GET', 'token'),
+        ('/api/patient-reports/batches', 'GET', 'token'),
+        ('/api/patient-reports/detail', 'POST', 'content-type, token'),
+    )
+    for path, method, requested_headers in checks:
         try:
             response = subprocess.check_output([
                 'curl', '-fsS', '--connect-timeout', '5', '--max-time', '10', '--suppress-connect-headers',
                 '-X', 'OPTIONS', '-D', '-', '-o', os.devnull, '-H', 'Origin: ' + OSS_SITE,
                 '-H', 'Access-Control-Request-Method: ' + method,
-                '-H', 'Access-Control-Request-Headers: ' + header, API_SITE + path,
+                '-H', 'Access-Control-Request-Headers: ' + requested_headers, API_SITE + path,
             ], text=True)
         except (OSError, subprocess.CalledProcessError):
             raise RuntimeError('测试 API 跨域预检请求失败 ' + path) from None
@@ -64,7 +71,8 @@ def verify_oss_api_access():
         headers = fields.get('Access-Control-Allow-Headers', '').split(',')
         if (not re.match(r'^HTTP/\S+ 2\d\d\b', status) or origins != [OSS_SITE]
                 or method not in {value.strip() for value in methods}
-                or header not in {value.strip().lower() for value in headers}):
+                or not {value.strip() for value in requested_headers.split(',')}
+                <= {value.strip().lower() for value in headers}):
             raise RuntimeError('测试 API 未允许 OSS 管理端跨域访问 ' + path)
 
 
@@ -147,6 +155,7 @@ def build_web(connection, work, commit, node, api_base):
     crypto_file.write_text(code)
     env = {name: value for name, value in os.environ.items() if not name.startswith('VUE_APP_')}
     env.update(NODE_ENV='production', PATH=str(node.parent) + ':' + env['PATH'],
+               VUE_APP_DDMP_AUTHENTICATED_REPORTS='true',
                VUE_APP_DDMP_WEB_KEY=key, VUE_APP_DDMP_WEB_IV=iv,
                VUE_APP_BASE_API=api_base, VUE_APP_SDX_URL='/integration-unconfigured/sdx',
                VUE_APP_EXAM='/integration-unconfigured/exam',
