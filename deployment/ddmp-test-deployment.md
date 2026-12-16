@@ -4,7 +4,7 @@
 
 | 服务 | 发布 | 状态检查 |
 | --- | --- | --- |
-| DDMP API 发布 | 在 `172.27.182.61` 切换并重启 `ddmp-test-api.service` | 检查服务器状态和公网 `/healthz` |
+| DDMP API 发布 | [发布已核验的 B，重启前先切至 A+](vision-test-operations.md) | 检查服务器状态和公网 `/healthz` |
 | DDMP PC OSS | 发布管理端到北京 OSS 测试桶 `digital-defocusing-myopia-prevention-test` | 核对 OSS 域名的首页、JS、CSS 和 API 跨域预检 |
 | DDMP PC 服务器部署 | 将管理端发布到 `172.27.182.61:8090` 的内网备用站点 | 检查服务器静态首页 |
 
@@ -28,6 +28,6 @@ python3 scripts/ddmp-test-deploy.py exam status
 
 在命令末尾追加 `--server-only` 可通过终端运行 PC 服务器测试目标。OSS 测试发布凭据需要测试桶的对象读写权限。首次上传时若 OSS 返回 `403 AccessDenied`，检查测试凭据对该桶的 `oss:PutObject` 授权。
 
-脚本从 `ddmp-test-deploy.py` 中固定的 Git 提交构建。验证其他版本与测试库兼容后，可在发布命令追加 `--commit <完整提交哈希>`。API 构建需要 JDK 8 与 Maven，管理端和独立检查端使用 x86_64 Node 14 和各自仓库已安装的依赖。
+管理端和独立检查端可追加 `--commit <完整提交哈希>`，API 不接受该参数。前端使用 x86_64 Node 14 和各自仓库已安装的依赖。
 
-发布从服务器沿用 DDMP 测试运行配置。MySQL 和 MongoDB 使用 `ddmptest`，MongoDB 和 Redis 位于 `172.27.182.62`。API 就绪检查失败时恢复上一个版本，已有的版本目录保留在 `/opt/ddmp-test/releases/`。OSS 管理端先上传资源，再切换首页。发布过程中被覆盖的 OSS 对象保存在 DeploySys 的 `data/local-ddmp-test/`，供恢复使用。
+发布从服务器沿用 DDMP 测试运行配置。MySQL 和 MongoDB 使用 `ddmptest`，MongoDB 和 Redis 位于 `172.27.182.62`。B 重启失败时保留 A+ 接流，已有的版本目录保留在 `/opt/ddmp-test/releases/`。OSS 管理端先上传资源，再切换首页。发布过程中被覆盖的 OSS 对象保存在 DeploySys 的 `data/local-ddmp-test/`，供恢复使用。

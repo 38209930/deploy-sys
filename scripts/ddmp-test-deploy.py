@@ -318,6 +318,11 @@ def main():
         parser.error('发布需使用完整 Git 提交，restart 只适用于 API')
     if args.server_only and args.component != 'web':
         parser.error('--server-only 仅适用于管理端')
+    if args.component == 'api':
+        if args.commit:
+            parser.error('测试 API 只发布审核回执中的 B，禁止直接指定旧提交')
+        runpy.run_path(str(SCRIPTS / 'vision-test-api.py'))['operate']('DDMP', args.action)
+        return
     if args.component == 'web' and not args.server_only and args.action == 'status':
         actual = verify_oss_web()
         result = oss(node14(), 'status')
@@ -333,8 +338,6 @@ def main():
     connection = runpy.run_path(str(SCRIPTS / 'm1x-test-api.py'))['Connection']()
     if args.action != 'deploy':
         ecs(connection, args.component, args.action)
-        if args.component == 'api':
-            print('public_health=' + json.loads(public_get(API_SITE, '/healthz'))['status'])
         return
     commit = args.commit or COMMITS[args.component]
     print('DDMP test ' + args.component + ' commit=' + commit, flush=True)
@@ -346,10 +349,7 @@ def main():
             raise RuntimeError('已有 DDMP 测试发布正在执行') from None
         with tempfile.TemporaryDirectory(prefix='build-', dir=STATE) as directory:
             work = Path(directory)
-            if args.component == 'api':
-                upload(connection, 'api', commit, build_api(work, commit))
-                print('public_health=' + json.loads(public_get(API_SITE, '/healthz'))['status'])
-            elif args.component == 'exam':
+            if args.component == 'exam':
                 dist = build_frontend(connection, work, commit, node14(), '/api', 'exam')
                 publish_static(connection, work, 'exam', commit, dist)
                 verify_public_exam(dist)

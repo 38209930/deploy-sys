@@ -4,7 +4,7 @@
 
 | deploySys 入口 | 操作 | 目标 |
 |---|---|---|
-| M1X → M1X API 测试环境 → test | 发布、重启、状态检查 | 172.27.182.61，m1x-test-api.service，18080 |
+| M1X → M1X API 测试环境 → test | 发布、重启、状态检查 | B 18082，A+ 18081 |
 | M1X → M1X Manage OSS → test | 发布、状态检查 | m1x-manage-test，https://m1x-man-test.svision100.com |
 | M1X → M1X Exam OSS → test | 发布、状态检查 | m1x-exam-test，https://m1x-exam-test.svision100.com |
 
@@ -12,12 +12,7 @@ API 公网健康检查为 `https://m1x-api-test.svision100.com/actuator/health`�
 
 ## API 发布规则
 
-- `scripts/m1x-test-api.py deploy` 固定构建已部署的兼容提交 `88cacbcab99f5ab8c8e804c209b41dd7120884ca`。当前阶段禁止使用工作分支或 release 的最新提交替代；匿名渠道白名单必须等待既定验收。待条件满足后，通过明确的代码变更调整锁定提交。
-- 在临时目录导出该提交，跳过 application 文件、部署目录和环境文件。使用 JDK 8 构建 API 及其依赖，执行 AccountChannelService、AccountChannelContract、ReportWebviewServiceImpl、TokenSigningIsolation 的定向测试；不构建或发布 Worker。
-- 验证 Spring Boot API 制品及无 application 配置后上传；服务端校验 SHA-256、备份旧 Jar、停止 API、替换并启动。健康、端口归属或哈希验收失败则恢复旧 Jar；恢复未确认时返回失败，需先检查状态，不盲目重发。
-- 仅操作 `/opt/m1x-test` 下已存在的 API 和 `m1x-test-api.service`。保留当前外部配置、独立签名、云数据服务、网络规则及服务启用状态；不安装数据服务、前端静态站点或 Worker。
-- SSH 沿用用户指定的售后测试服务器文档，只在运行进程内解析；密码通过匿名管道交给 sshpass。使用已信任的主机指纹，不自动接受新指纹。需要本机 Python 3、sshpass、Git、Maven、JDK 8 及测试服务器网络可达。
-- 发布备份保留在 API releases 目录，脚本不自动清理历史备份；不迁移数据库、不创建账号、不执行生产发布。
+见[共享测试机双实例运维](vision-test-operations.md)。旧脚本命令已转交新工具。禁止重启 18080 代替发布，原进程仍承担 18445 训练回调。生产、Worker、管理端与检查端不跟随菜单操作。
 
 ## 前端发布规则
 
@@ -27,7 +22,7 @@ API 公网健康检查为 `https://m1x-api-test.svision100.com/actuator/health`�
 
 此次接入仅保存菜单、验证构建与只读运行态，不触发菜单中的 API 发布、重启或 OSS 上传。前端上传后的多渠道登录、切号、多标签、报告免登录和匿名接口依赖验收仍遵守原计划。
 
-## 本次接入验证
+## 历史单实例接入验证（已过期）
 
 - deploySys 私有菜单保存成功；对照保存前备份逐项断言，所有既有目标及其他项目保持一致。
 - 5 项定向测试通过，覆盖菜单幂等、生产目标保留、构建排除配置、API 制品校验、失败启动恢复旧 Jar 且不改私有配置，以及 check 操作不连接服务器。

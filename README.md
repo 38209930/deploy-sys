@@ -174,7 +174,7 @@ python3 -m py_compile deploysys.py deploysys_gui.py tests/test_deploysys.py
 
 ## M1X API / Worker 分离版发布
 
-M1X 的测试环境已单独接入，入口、版本限制和 OSS 测试目标见 [M1X 测试部署](deployment/m1x-test-deployment.md)。测试环境只有一个 API；生产 API/Worker 入口保持原样。
+DDMP、ETBST 和 M1-X 的测试 API 使用[双实例发布和重启](deployment/vision-test-operations.md)。[M1X 测试部署](deployment/m1x-test-deployment.md)另列 OSS 入口。生产 API/Worker 入口保持原样。
 
 `scripts/deploy-m1x-api-systemd.sh` 用于发布 API/Worker 分离后的 M1X API。脚本只操作 `m1x-api.service`，不会启动、停止或重启 Worker；Worker 状态只作为验收信息输出。
 

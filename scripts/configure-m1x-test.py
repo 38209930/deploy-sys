@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """将 M1X 测试 API 和两个 OSS 测试目标写入 deploySys 私有菜单。"""
 from pathlib import Path
+import runpy
 import shlex
 import sys
 
@@ -9,10 +10,6 @@ sys.path.insert(0, str(ROOT))
 from deploysys_store import ConfigStore, ConfigError
 
 WORKSPACE = Path('/Volumes/SSD/work/ddmp/prod/stopmp/M1-X')
-
-
-def api_command(action):
-    return ['python3 ' + shlex.quote(str(ROOT / 'scripts/m1x-test-api.py')) + ' ' + action]
 
 
 def update_menu(data):
@@ -27,9 +24,8 @@ def update_menu(data):
         if len(matches) != 1:
             raise ConfigError('未找到唯一前端服务：' + sid)
         fronts[sid] = matches[0]
-    targets = {'test': {'shell': 'bash', 'release_required': False,
-                        'commands': {'run': api_command('deploy'), 'restart': api_command('restart')},
-                        'status_commands': api_command('status')}}
+    tool = runpy.run_path(str(ROOT / 'scripts/vision-test-api.py'))
+    targets = {'test': tool['target']('M1-X')}
     matches = [s for s in services if s['id'] == 'm1x-api-test']
     if len(matches) > 1:
         raise ConfigError('测试 API 菜单重复')

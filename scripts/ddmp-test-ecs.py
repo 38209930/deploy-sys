@@ -163,6 +163,8 @@ def deploy(request, current):
 
 
 def main(request):
+    if request['component'] == 'api':
+        raise RuntimeError('旧 DDMP API 单实例操作已停用，请使用双实例入口')
     with (ROOT / '.deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = CURRENT.resolve(strict=True)

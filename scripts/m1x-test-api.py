@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1X 测试 API：锁定兼容提交构建，保留服务器私有配置；不部署 Worker。"""
+"""M1X 测试双实例兼容入口，保留受控 SSH 通道。"""
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import runpy
 import shutil
 import subprocess
 import sys
@@ -152,7 +153,7 @@ class Connection:
         return result.stdout
 
     def remote(self, action, **values):
-        self.run('python3 -c ' + shlex.quote(REMOTE), payload=json.dumps(dict(action=action, **values)))
+        raise RuntimeError('已停用 18080 单实例发布，请使用测试双实例入口')
 
 
 def export_source(destination):
@@ -211,23 +212,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('check', 'status', 'restart', 'deploy'))
     args = parser.parse_args()
-    print('test_api=%s:18080 service=m1x-test-api commit=%s health=%s' % (HOST, COMMIT, PUBLIC_HEALTH), flush=True)
     if args.action == 'check':
+        print('M1-X test B=18082 A+=18081，旧版 18080 仅保留回调职责')
         return
-    connection = Connection()
-    if args.action != 'deploy':
-        connection.remote(args.action)
-        return
-    connection.remote('status')
-    with build_api() as jar:
-        import uuid
-        stage = '/opt/m1x-test/releases/.upload-' + uuid.uuid4().hex + '.jar'
-        sha = hashlib.sha256(jar.read_bytes()).hexdigest()
-        try:
-            connection.run((jar, stage), copy=True)
-            connection.remote('deploy', stage=stage, sha256=sha)
-        finally:
-            connection.run('rm -f -- ' + shlex.quote(stage))
+    tool = runpy.run_path(str(Path(__file__).with_name('vision-test-api.py')))
+    tool['operate']('M1-X', args.action)
 
 
 if __name__ == '__main__':

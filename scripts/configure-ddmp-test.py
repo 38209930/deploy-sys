@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """在 DeploySys 的 DDMP API 和 PC OSS 菜单增加测试目标。"""
 from pathlib import Path
+import runpy
 import shlex
 import sys
 
@@ -23,10 +24,12 @@ def update_menu(data):
         matches = [service for service in services if service['id'] == service_id]
         if len(matches) != 1:
             raise ConfigError('未找到唯一 DDMP 服务 ' + service_id)
+        if component == 'api':
+            tool = runpy.run_path(str(ROOT / 'scripts/vision-test-api.py'))
+            matches[0]['targets']['test'] = tool['target']('DDMP')
+            continue
         entry = command + ' ' + component
         commands = {'run': [entry + ' deploy' + options]}
-        if component == 'api':
-            commands['restart'] = [entry + ' restart']
         matches[0]['targets']['test'] = {
             'shell': 'bash',
             'release_required': False,
